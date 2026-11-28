@@ -1,63 +1,88 @@
-
+/*
+ * El Taller de FHF - Pantalla para eliptico / Elliptical display
+ * Arduino Nano (ATmega328P), LCD ST7920 128x64, U8g2, EEPROM.
+ *
+ * PERSONALIZAR / CUSTOMIZE:
+ * Editar nombresUsuarios mas abajo. Mantener cuatro nombres cortos
+ * (hasta 9 caracteres ASCII; sin tildes para estas fuentes).
+ * Edit nombresUsuarios below. Keep four short names (up to 9 ASCII
+ * characters; avoid accented letters with the selected fonts).
+ * Changing a name does not erase the counters stored for that slot.
+ * Cambiar un nombre no borra los contadores de esa posicion.
+ *
+ * CONEXIONES / WIRING:
+ * LCD E/SCLK -> D9; R/W/SID -> D10; RS/CS -> D8.
+ * Reed switch: D2 to GND. Buttons: A3 red, A2 yellow 1,
+ * A1 yellow 2, A0 green; each button closes to GND (INPUT_PULLUP).
+ * LCD power: 5V and common GND. See the wiring diagram for
+ * contrast, backlight and the remaining display connections.
+ *
+ * CONTROLES / CONTROLS:
+ * Verde / Green: siguiente usuario / next user.
+ * Rojo / Red: acumular y reiniciar sesion / add session to totals and reset.
+ * Amarillo 1 / Yellow 1: sesion / session screen.
+ * Amarillo 2 / Yellow 2: acumulados / totals screen.
+ * Amarillo 2 + rojo / Yellow 2 + red: borrar usuario / clear user counters.
+ * Ambos amarillos / Both yellow buttons: TEST, +100 pulses and +60 seconds.
+ *
+ * El contador suma un paso por pulso aceptado. La relacion con el movimiento
+ * depende del sensor. La cifra "Velocidad" no esta calibrada en km/h.
+ * One step is counted per accepted pulse. Its relation to movement depends
+ * on the sensor. The value labelled "Velocidad" is not calibrated in km/h.
+ * This version retains the last speed value after movement stops.
+ * Esta version conserva la ultima velocidad al detenerse.
+ */
 #include <U8g2lib.h>
 #include <EEPROM.h>
 
-// Display ST7920 modo serial (3 wires)
+// ST7920 serie / serial: rotation, clock D9, data D10, CS D8, no MCU reset pin.
 U8G2_ST7920_128X64_F_SW_SPI u8g2(U8G2_R0, 9, 10, 8, U8X8_PIN_NONE);
 
-// Entradas
+// Entradas / Inputs (Nano: 17=A3, 16=A2, 15=A1, 14=A0).
 #define PULSO       2
 #define B_ROJO      17
 #define B_AMARILLO1 16
 #define B_AMARILLO2 15
 #define B_VERDE     14
 
-// --- Multiusuario ---
+// --- Cuatro usuarios / Four user slots ---
 #define TOTAL_USERS 4
 
-#define EEPROM_LASTUSER  200   // cualquier dirección libre
+#define EEPROM_LASTUSER  200   // Last-user byte; separate from user records at addresses 0..63.
 
-
-// Nombres fijos de usuarios
+// CAMBIAR NOMBRES AQUI / EDIT USER NAMES HERE (keep four entries).
 const char* nombresUsuarios[] = {
-  "Fernando",
-  "Analia",
-  "Sofia",
+  "Usuario 1",
+  "Usuario 2",
+  "Usuario 3",
   "Invitado"
 };
 
 const int cantidadUsuarios = sizeof(nombresUsuarios) / sizeof(nombresUsuarios[0]);
 
-
-
-
-byte usuarioActual = 0;   // 0,1,2 → Usuario 1,2,3
+byte usuarioActual = 0;   // Indices 0..3 / User indices 0..3.
 
 byte pantallaactiva = 1;
 
-// obtiene dirección en EEPROM según usuario
+// EEPROM: 16 bytes per user, four 32-bit counters; times are milliseconds.
 #define EEPROM_PASOS(u)   ((u)*16 + 0)
 #define EEPROM_TIEMPO(u)  ((u)*16 + 4)
 #define EEPROM_PASOS_ODOM(u)     ((u)*16 + 8)
 #define EEPROM_TIEMPO_ODOM(u)    ((u)*16 + 12)
 
-
-
-// variables odometro
+// Acumulados de sesiones anteriores / Totals from previous sessions.
 
 unsigned long pasosOdom = 0;
 unsigned long tiempoOdom = 0;
 
-
-
-// Variables contadores
+// Contadores compartidos con la ISR / Counters shared with the pulse ISR.
 volatile unsigned long pasos = 0;
 volatile unsigned long lastPulseMicros = 0;
 volatile unsigned long prevPulseMicros = 0;
 
 const unsigned long DEBOUNCE_US = 50000UL;
 
-// Control tiempo
+// Tiempo de sesion / Session timing (milliseconds).
 unsigned long tiempoTotal = 0;
 unsigned long ultimoUpdate = 0;
 volatile unsigned long ultimoPulso = 0;
@@ -79,9 +104,7 @@ unsigned long periodo = 0;
 
 unsigned long vel_h = 0;
 
-
 char txt[22];
-
 
 bool bloqueoGuardado = false;
 
@@ -99,13 +122,7 @@ void cargarUsuario(byte u) {
   if (pasosOdom > 100000000UL) pasosOdom = 0;
   if (tiempoOdom > 1000UL * 3600UL * 1000UL) tiempoOdom = 0;
 
-
 }
-
-
-
-
-
 
 void guardarUsuario(byte u) {
 
@@ -116,35 +133,30 @@ void guardarUsuario(byte u) {
 
 }
 
-
-
-
-
 void cambiarUsuario() {
-  // Primero guardar datos del usuario actual
+  // Guardar usuario actual / Save current user before switching.
   guardarUsuario(usuarioActual);
 
-  // Cambiar al siguiente
+  // Siguiente usuario / Next user, wrapping around after the last slot.
   usuarioActual++;
   if (usuarioActual >= TOTAL_USERS) usuarioActual = 0;
 
-  // Guardar último usuario seleccionado
+  // Recordar seleccion / Remember the last selected user.
   EEPROM.put(EEPROM_LASTUSER, usuarioActual);
 
-  // Cargar datos del nuevo usuario
+  // Cargar contadores / Load counters for the new user.
   cargarUsuario(usuarioActual);
 }
-
 
 void resetUsuario() {
 
  bloqueoGuardado = true;
 
-  // sumar sesión al odómetro
+  // Sumar sesion a acumulados / Add current session to totals.
   pasosOdom  += pasos;
   tiempoOdom += tiempoTotal;
 
-  // reset sesión
+  // Reiniciar sesion / Reset session counters and pulse timestamps.
   pasos = 0;
   tiempoTotal = 0;
   prevPulseMicros = 0;
@@ -152,8 +164,7 @@ void resetUsuario() {
 
   guardarUsuario(usuarioActual);
 
-  bloqueoGuardado = false;  // ✔ habilitar de nuevo
-
+  bloqueoGuardado = false;  // Reanudar guardado / Allow saving again.
 
 }
 
@@ -164,10 +175,9 @@ void setup() {
   pinMode(B_AMARILLO2, INPUT_PULLUP);
   pinMode(B_VERDE, INPUT_PULLUP);
 
-  // carga usuario 0
+  // Restaurar ultimo usuario; usar 0 si no es valido / Restore last valid user.
 
-
-  EEPROM.get(EEPROM_LASTUSER, usuarioActual);
+EEPROM.get(EEPROM_LASTUSER, usuarioActual);
   if (usuarioActual >= TOTAL_USERS) usuarioActual = 0;
 
   cargarUsuario(usuarioActual);
@@ -183,12 +193,12 @@ void loop() {
 
   ahora = millis();
 
-  // --- Control del tiempo ---
+  // Tiempo activo hasta 5 s despues del pulso / Active for 5 s after a pulse.
   tiempoActivo = (ahora - ultimoPulso < 5000);
   if (tiempoActivo) tiempoTotal += (ahora - ultimoUpdate);
   ultimoUpdate = ahora;
 
-  // --- Velocidad ---
+  // Indicador derivado del intervalo / Pulse-interval rate; factor 2 retained.
   periodo = 0;
   noInterrupts();
   periodo = lastPulseMicros - prevPulseMicros;
@@ -199,30 +209,29 @@ void loop() {
     vel_h = (unsigned long)(60.0 * 2000000.0 / periodo);
   }
 
-  // Guardar cuando se detiene 5s
+  // Save while stopped on screen 1; EEPROM.put updates only changed bytes.
   if (!bloqueoGuardado && pantallaactiva == 1 && !tiempoActivo && (ahora - ultimoPulso) >= 5000) {
   guardarUsuario(usuarioActual);
 }
 
-  
-  // --- Botón rojo: borrar usuario ---
+// Rojo: acumular y reiniciar sesion / Red: save totals and reset session.
   if (digitalRead(B_ROJO) == LOW) {
     resetUsuario();
     delay(300);
   }
 
-  // --- Botón verde: cambiar usuario ---
+  // Verde: siguiente usuario / Green: next user.
   if (digitalRead(B_VERDE) == LOW) {
     cambiarUsuario();
     delay(300);
   }
 
-
- if (digitalRead(B_AMARILLO1) == LOW)
+if (digitalRead(B_AMARILLO1) == LOW)
    { pantallaactiva = 1;
      borradoHecho = false;
     if (digitalRead(B_AMARILLO2) == LOW)
       {
+       // Prueba manual / Manual test: adds synthetic counts, not sensor data.
        pasos = pasos + 100;
        tiempoTotal = tiempoTotal + 60000;
        delay (1000);
@@ -234,9 +243,8 @@ void loop() {
   {
     pantallaactiva = 2;
   } 
- 
- 
-  if (digitalRead(B_AMARILLO2) == LOW && digitalRead(B_ROJO) == LOW)
+
+if (digitalRead(B_AMARILLO2) == LOW && digitalRead(B_ROJO) == LOW)
    {
 
     if (!borradoHecho)
@@ -251,48 +259,39 @@ void loop() {
 
    }
 
-
-
- if (pantallaactiva == 1) pantallaprincipal();
+if (pantallaactiva == 1) pantallaprincipal();
 
  if (pantallaactiva == 2) pantallaodometro();
 
-
-
-
 }
-
-
-
 
 void pantallaprincipal(void)
 {
-// ----------- PANTALLA PRINCIPAL ----------
+// ----------- SESION / SESSION SCREEN -----------
   u8g2.clearBuffer();
-  
 
-  // Usuario
+// Usuario / User name
   
   //u8g2.setFont(u8g2_font_8x13_tf);
   //u8g2.drawStr(0,14, "U:");
   u8g2.setFont(u8g2_font_ncenB14_tr);
   u8g2.drawStr(0,14,nombresUsuarios[usuarioActual]);
 
-  // PASOS
+  // PASOS / ACCEPTED PULSES
   u8g2.setFont(u8g2_font_8x13_tf);
   u8g2.drawStr(0, 30, "Pasos:");
    u8g2.setFont(u8g2_font_ncenB14_tr);
   snprintf(txt, sizeof(txt), "%lu", pasos);
   u8g2.drawStr(128 - u8g2.getStrWidth(txt), 30, txt);
 
-  // VELOCIDAD
+  // VELOCIDAD / MOVEMENT RATE
   u8g2.setFont(u8g2_font_8x13_tf);
   u8g2.drawStr(0, 46, "Velocidad:");
   u8g2.setFont(u8g2_font_ncenB14_tr);
   snprintf(txt, sizeof(txt), "%lu", vel_h);
   u8g2.drawStr(128 - u8g2.getStrWidth(txt), 46, txt);
 
-  // TIEMPO
+  // TIEMPO / SESSION TIME
   totalSec = tiempoTotal / 1000;
   hh = totalSec / 3600;
   mm = (totalSec % 3600) / 60;
@@ -306,12 +305,11 @@ void pantallaprincipal(void)
 
   u8g2.sendBuffer();
 
-
 }
 
 void pantallaodometro(void)
 {
-// ----------- PANTALLA ODOMETRO ----------
+// ----------- ACUMULADOS / TOTALS SCREEN -----------
 
  u8g2.clearBuffer();
 
@@ -329,12 +327,12 @@ void pantallaodometro(void)
     EEPROM.get(EEPROM_PASOS(u), pOdoa);
     EEPROM.get(EEPROM_TIEMPO(u), tOdoa);
 
-    // tiempo hh:mm
+    // Tiempo total hh:mm / Total time hh:mm.
     ss = (tOdo + tOdoa) / 1000;
     hh  = ss / 3600;
     mm  = (ss % 3600) / 60;
 
-    // línea: Nombre  pasos  hh:mm
+    // Fila / Row: name, accumulated pulses, time hh:mm.
     snprintf(txt, sizeof(txt),"%-9s %5lu %02lu:%02lu", nombresUsuarios[u], (pOdo + pOdoa), hh, mm );
     u8g2.drawStr(0, 12 + u * 13, txt);
 
@@ -342,21 +340,19 @@ void pantallaodometro(void)
 
   u8g2.sendBuffer();
 
-
 }
-
 
 void borrarOdometroUsuarioActual()
 {
   bloqueoGuardado = true;
 
-  // borrar EEPROM solo del usuario actual
+  // Borrar solo este usuario / Clear EEPROM counters for this user only.
   EEPROM.put(EEPROM_PASOS(usuarioActual), 0UL);
   EEPROM.put(EEPROM_TIEMPO(usuarioActual), 0UL);
   EEPROM.put(EEPROM_PASOS_ODOM(usuarioActual), 0UL);
   EEPROM.put(EEPROM_TIEMPO_ODOM(usuarioActual), 0UL);
 
-  // limpiar RAM
+  // Limpiar contadores en RAM / Clear counters in RAM.
   pasos = 0;
   tiempoTotal = 0;
   pasosOdom = 0;
@@ -367,7 +363,7 @@ void borrarOdometroUsuarioActual()
 
   bloqueoGuardado = false;
 
-  // mensaje
+  // Confirmacion en pantalla / On-screen confirmation.
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_ncenB14_tr);
   u8g2.drawStr(0, 20, "USUARIO");
@@ -375,9 +371,6 @@ void borrarOdometroUsuarioActual()
   u8g2.sendBuffer();
   delay(1000);
 }
-
-
-
 
 void borrarTodosLosOdomentros()
 {
@@ -391,7 +384,7 @@ void borrarTodosLosOdomentros()
     EEPROM.put(EEPROM_TIEMPO(u), 0UL);
   }
 
-  // limpiar RAM del usuario actual
+  // Limpiar contadores en RAM / Clear counters in RAM. del usuario actual
   pasos = 0;
   tiempoTotal = 0;
   pasosOdom = 0;
@@ -402,8 +395,6 @@ void borrarTodosLosOdomentros()
 
   bloqueoGuardado = false;
 
-
-
 u8g2.clearBuffer();
 u8g2.setFont(u8g2_font_ncenB14_tr);
 u8g2.drawStr(0, 20, "ODOMETROS");
@@ -411,16 +402,9 @@ u8g2.drawStr(0, 40, "BORRADOS");
 u8g2.sendBuffer();
 delay(1000);
 
-
-
-
 }
 
-
-
-
-
-// ----------- ISR -------------
+// ISR: count falling edges at least 50 ms apart (reed debounce).
 void isrPaso() {
   unsigned long t = micros();
 
